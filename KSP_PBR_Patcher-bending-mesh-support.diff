@@ -1,0 +1,447 @@
+diff --git a/Patcher/data/model/mu_data.py b/Patcher/data/model/mu_data.py
+index 0a7d4e6..c5c208d 100644
+--- a/Patcher/data/model/mu_data.py
++++ b/Patcher/data/model/mu_data.py
+@@ -7,6 +7,7 @@ from data.model.types.core.byte_writer import ByteWriter
+ from data.model.types.core.int3 import Int3
+ from data.model.types.core.vec2 import Vec2
+ from data.model.types.core.vec3 import Vec3
++from data.model.types.core.vec4 import Vec4
+ from data.model.types.material.material_property import MaterialPropertyTexture, MaterialProperty
+ from data.model.types.tag.tag_material_property import MaterialPropertyTag
+ from data.model.types.material.materials import Materials
+@@ -19,6 +20,18 @@ from utils.exceptions import AttributeNotFoundError, AttributeInvalidError, Argu
+ from utils.team_color import TeamColor
+ 
+ 
++
++# Mesh data lives in a MeshFilter, or inside a SkinnedMeshRenderer for bending (skinned) meshes;
++# the triangle and vertex operations work on either.
++MESH_DATA_TAGS = {MuTag.MeshFilter, MuTag.SkinnedMeshRenderer}
++
++
++def mesh_data_of(transform):
++    if MuTag.MeshFilter in transform:
++        return transform[MuTag.MeshFilter]
++    return transform[MuTag.SkinnedMeshRenderer].mesh_data
++
++
+ class MuData:
+     def __init__(self,
+                  name: str,
+@@ -125,6 +138,41 @@ class MuData:
+ 
+         raise ArgumentException(f"No transforms were found with the name {transform_name}")
+ 
++    def copy_transform_for_split(self, transform_name: str, new_name: str, as_child: bool) -> Transform:
++        """A new transform for triangles split off transform_name: a copy holding only the mesh and its renderer
++        (no colliders, animations or other components, and none of the source's children, which a plain copy would
++        duplicate). As a child of the source with an identity local transform it follows every animation of the
++        source; otherwise it is a sibling with the source's local transform, as before."""
++        keep = {MuTag.UnityInfo, MuTag.MeshFilter, MuTag.MeshRenderer, MuTag.SkinnedMeshRenderer}
++        sources = self.get_transforms(transform_name)
++        if len(sources) == 0:
++            raise ArgumentException(f"No transforms were found with the name {transform_name}")
++        source = sources[0]
++        children, source.children = source.children, []
++        try:
++            copy = deepcopy(source)
++        finally:
++            source.children = children
++        copy.name = new_name
++        copy.data = {tag: component for tag, component in copy.data.items() if tag in keep}
++        if as_child:
++            copy.position = Vec3(0, 0, 0); copy.rotation = Vec4(0, 0, 0, 1); copy.scale = Vec3(1, 1, 1)
++            source.children.append(copy)
++        else:
++            parent = self._parent_of(source)
++            parent.children.append(copy)
++        return copy
++
++    def _parent_of(self, transform: Transform) -> Transform:
++        queue: deque[Transform] = deque([self.root_transform])
++        while queue:
++            t = queue.pop()
++            for child in t.children:
++                if child is transform:
++                    return t
++                queue.append(child)
++        raise ArgumentException(f"{transform.name} has no parent")
++
+     def set_parent(self, parent_name: str, transform_names: list[str]):
+         if self.root_transform.name in transform_names:
+             raise ArgumentException("Cannot set root transform parent to child")
+@@ -177,8 +225,8 @@ class MuData:
+ 
+     # Modifications - Transform Mesh Data
+     def copy_triangles(self, source: str, destination: str | None, triangle_indices: list[int]):
+-        mesh_transforms_source = self.get_transforms(source, MuTag.MeshFilter)
+-        mesh_source = mesh_transforms_source[0][MuTag.MeshFilter]
++        mesh_transforms_source = self.get_transforms(source, MESH_DATA_TAGS)
++        mesh_source = mesh_data_of(mesh_transforms_source[0])
+ 
+         split_triangles_temp: list[Int3] = []
+         for index in triangle_indices:
+@@ -221,8 +269,8 @@ class MuData:
+             mesh_source.vertex_data.extend(split_vertex_data)
+             mesh_source.triangles.extend(split_triangles)
+         else:
+-            mesh_transforms_dest = self.get_transforms(destination, MuTag.MeshFilter)
+-            mesh_dest = mesh_transforms_dest[0][MuTag.MeshFilter]
++            mesh_transforms_dest = self.get_transforms(destination, MESH_DATA_TAGS)
++            mesh_dest = mesh_data_of(mesh_transforms_dest[0])
+ 
+             dest_num_vertices = len(mesh_dest.vertex_data)
+             for i in range(len(split_triangles)):
+@@ -236,8 +284,8 @@ class MuData:
+             mesh_dest.triangles.extend(split_triangles)
+ 
+     def remove_triangles(self, source: str, triangle_indices: list[int]):
+-        mesh_transforms_source = self.get_transforms(source, MuTag.MeshFilter)
+-        mesh_source = mesh_transforms_source[0][MuTag.MeshFilter]
++        mesh_transforms_source = self.get_transforms(source, MESH_DATA_TAGS)
++        mesh_source = mesh_data_of(mesh_transforms_source[0])
+ 
+         vert_indices_to_keep: set[int] = set()
+ 
+@@ -272,23 +320,36 @@ class MuData:
+             )
+ 
+     def edit_vertices(self, mesh_name: str, positions: dict[int, Vec3]):
+-        transforms = self.get_transforms(mesh_name, MuTag.MeshFilter)
++        transforms = self.get_transforms(mesh_name, MESH_DATA_TAGS)
+         if len(transforms) == 0:
+             raise ArgumentException(f"No mesh-data-containing transforms were found with the name {mesh_name}")
+ 
+         for transform in transforms:
+-            mesh = transform[MuTag.MeshFilter]
++            mesh = mesh_data_of(transform)
+ 
+             for index, position in positions.items():
+                 mesh.vertex_data[index].position = position
+ 
++    def edit_bone_weights(self, mesh_name: str, weights: dict):
++        transforms = self.get_transforms(mesh_name, MESH_DATA_TAGS)
++        if len(transforms) == 0:
++            raise ArgumentException(f"No mesh-data-containing transforms were found with the name {mesh_name}")
++
++        for transform in transforms:
++            mesh = mesh_data_of(transform)
++
++            for index, weight in weights.items():
++                if mesh.vertex_data[index].bone_weight is None:
++                    raise ArgumentException(f"{mesh_name} has no bone weights to edit")
++                mesh.vertex_data[index].bone_weight = weight
++
+     def edit_uvs(self, mesh_name: str, uvs: dict[int, Vec2], is_uv2: bool = False):
+-        transforms = self.get_transforms(mesh_name, MuTag.MeshFilter)
++        transforms = self.get_transforms(mesh_name, MESH_DATA_TAGS)
+         if len(transforms) == 0:
+             raise ArgumentException(f"No mesh-data-containing transforms were found with the name {mesh_name}")
+ 
+         for transform in transforms:
+-            mesh = transform[MuTag.MeshFilter]
++            mesh = mesh_data_of(transform)
+ 
+             for index, uv in uvs.items():
+                 if is_uv2:
+@@ -297,23 +358,23 @@ class MuData:
+                     mesh.vertex_data[index].uv = uv
+ 
+     def edit_normals(self, mesh_name: str, normals: dict[int, Vec3]):
+-        transforms = self.get_transforms(mesh_name, MuTag.MeshFilter)
++        transforms = self.get_transforms(mesh_name, MESH_DATA_TAGS)
+         if len(transforms) == 0:
+             raise ArgumentException(f"No mesh-data-containing transforms were found with the name {mesh_name}")
+ 
+         for transform in transforms:
+-            mesh = transform[MuTag.MeshFilter]
++            mesh = mesh_data_of(transform)
+ 
+             for index, normal in normals.items():
+                 mesh.vertex_data[index].normal = normal
+ 
+     def edit_normals_average(self, mesh_name: str, vertex_indices: list[list[int]]):
+-        transforms = self.get_transforms(mesh_name, MuTag.MeshFilter)
++        transforms = self.get_transforms(mesh_name, MESH_DATA_TAGS)
+         if len(transforms) == 0:
+             raise ArgumentException(f"No mesh-data-containing transforms were found with the name {mesh_name}")
+ 
+         for transform in transforms:
+-            mesh = transform[MuTag.MeshFilter]
++            mesh = mesh_data_of(transform)
+ 
+             for group in vertex_indices:
+                 normal_sum = Vec3(0, 0, 0)
+diff --git a/Patcher/data/model/operations/add_geometry.py b/Patcher/data/model/operations/add_geometry.py
+new file mode 100644
+index 0000000..7687fd9
+--- /dev/null
++++ b/Patcher/data/model/operations/add_geometry.py
+@@ -0,0 +1,68 @@
++from copy import deepcopy
++from pathlib import Path
++from typing import Any
++
++from data.model.mu_data import MuData, MESH_DATA_TAGS, mesh_data_of
++from data.model.operations.operation import Operation
++from data.model.types.core.int3 import Int3
++from data.model.types.core.int4 import Int4
++from data.model.types.core.vec2 import Vec2
++from data.model.types.core.vec3 import Vec3
++from data.model.types.core.vec4 import Vec4
++from data.model.types.transform_components.mesh_components.bone_weights import BoneWeight
++from utils.exceptions import ArgumentException
++from utils.yaml_load import get_yaml_parameter
++
++
++class OperationAddGeometry(Operation):
++    """Append vertices and triangles to a mesh.
++
++    copy:         for each new vertex, the existing vertex whose other data (uv2, tangent, colour, ...) it copies
++    positions:    [[x, y, z], ...]
++    uvs:          [[u, v], ...]
++    normals:      optional [[x, y, z], ...]
++    bone_weights: optional [[[bone, ...], [weight, ...]], ...] (up to 4 each)
++    triangles:    [[a, b, c], ...] indexing the new vertices (0 = the first one added here)
++    Unlike copy_triangles, faces made here can share their vertices, which keeps cut meshes small."""
++
++    def __init__(self, transform: str, copy: list[int], positions: list, uvs: list, normals: list | None,
++                 bone_weights: list | None, triangles: list):
++        self.transform = transform
++        self.copy, self.positions, self.uvs, self.normals = copy, positions, uvs, normals
++        self.bone_weights, self.triangles = bone_weights, triangles
++
++    def apply(self, mu_data: MuData, game_data_dir: Path):
++        transforms = mu_data.get_transforms(self.transform, MESH_DATA_TAGS)
++        if len(transforms) == 0:
++            raise ArgumentException(f"No mesh-data-containing transforms were found with the name {self.transform}")
++        for transform in transforms:
++            mesh = mesh_data_of(transform)
++            base = len(mesh.vertex_data)
++            for k, src in enumerate(self.copy):
++                v = deepcopy(mesh.vertex_data[src])
++                v.position = Vec3(*[float(x) for x in self.positions[k]])
++                if v.uv is not None: v.uv = Vec2(*[float(x) for x in self.uvs[k]])
++                if self.normals is not None and v.normal is not None: v.normal = Vec3(*[float(x) for x in self.normals[k]])
++                if self.bone_weights is not None and v.bone_weight is not None:
++                    bones, weights = self.bone_weights[k]
++                    b = [int(x) for x in bones] + [0] * (4 - len(bones)); w = [float(x) for x in weights] + [0.0] * (4 - len(weights))
++                    v.bone_weight = BoneWeight(Int4(*b), Vec4(*w))
++                mesh.vertex_data.append(v)
++            for a, b, c in self.triangles:
++                mesh.triangles.append(Int3(base + int(a), base + int(b), base + int(c)))
++
++    @staticmethod
++    def from_yaml(yaml: dict[str, Any]) -> 'OperationAddGeometry':
++        transform = get_yaml_parameter(yaml, "transform", str)
++        copy = yaml.get("copy"); positions = yaml.get("positions"); uvs = yaml.get("uvs"); triangles = yaml.get("triangles")
++        if not (isinstance(copy, list) and isinstance(positions, list) and isinstance(uvs, list) and isinstance(triangles, list)):
++            raise ArgumentException("add_geometry needs copy, positions, uvs and triangles lists")
++        n = len(copy)
++        normals = yaml.get("normals"); bone_weights = yaml.get("bone_weights")
++        for name, lst in (("positions", positions), ("uvs", uvs), ("normals", normals), ("bone_weights", bone_weights)):
++            if lst is not None and len(lst) != n:
++                raise ArgumentException(f"add_geometry: {name} has {len(lst)} entries for {n} vertices")
++        for t in triangles:
++            if len(t) != 3 or not all(0 <= int(i) < n for i in t):
++                raise ArgumentException(f"add_geometry: bad triangle {t}")
++        return OperationAddGeometry(transform, copy, positions, uvs, normals, bone_weights, triangles)
+diff --git a/Patcher/data/model/operations/edit_bindposes.py b/Patcher/data/model/operations/edit_bindposes.py
+new file mode 100644
+index 0000000..2cdd4da
+--- /dev/null
++++ b/Patcher/data/model/operations/edit_bindposes.py
+@@ -0,0 +1,40 @@
++import struct
++from pathlib import Path
++from typing import Any
++
++from data.model.mu_data import MuData, MESH_DATA_TAGS, mesh_data_of
++from data.model.operations.operation import Operation
++from utils.exceptions import ArgumentException
++from utils.yaml_load import get_yaml_parameter
++
++
++class OperationEditBindposes(Operation):
++    """Replace bind poses of a bending (skinned) mesh.
++
++    bindposes: {bone index: [16 floats, row by row]}
++    A mesh can carry each bone at its own rest pose: with a bind pose B' = B . X a bone moves the mesh's vertices as if
++    they sat at X v. Pieces cut from a stock face use this to follow the face exactly while it bends."""
++
++    def __init__(self, transform: str, bindposes: dict[int, list[float]]):
++        self.transform = transform
++        self.bindposes = bindposes
++
++    def apply(self, mu_data: MuData, game_data_dir: Path):
++        transforms = mu_data.get_transforms(self.transform, MESH_DATA_TAGS)
++        if len(transforms) == 0:
++            raise ArgumentException(f"No mesh-data-containing transforms were found with the name {self.transform}")
++        for transform in transforms:
++            mesh = mesh_data_of(transform)
++            if mesh.bind_poses is None:
++                raise ArgumentException(f"{self.transform} has no bind poses")
++            for bone, m in self.bindposes.items():
++                for k, x in enumerate(m):
++                    mesh.bind_poses.poses[16 * bone + k] = struct.unpack('<i', struct.pack('<f', float(x)))[0]
++
++    @staticmethod
++    def from_yaml(yaml: dict[str, Any]) -> 'OperationEditBindposes':
++        transform = get_yaml_parameter(yaml, "transform", str)
++        bp = yaml.get("bindposes")
++        if not isinstance(bp, dict) or not all(len(v) == 16 for v in bp.values()):
++            raise ArgumentException("edit_bindposes needs bindposes: {bone: [16 floats]}")
++        return OperationEditBindposes(transform, {int(k): [float(x) for x in v] for k, v in bp.items()})
+diff --git a/Patcher/data/model/operations/edit_bone_weights.py b/Patcher/data/model/operations/edit_bone_weights.py
+new file mode 100644
+index 0000000..f8e88da
+--- /dev/null
++++ b/Patcher/data/model/operations/edit_bone_weights.py
+@@ -0,0 +1,39 @@
++from pathlib import Path
++from typing import Any
++
++from data.model.mu_data import MuData
++from data.model.operations.operation import Operation
++from data.model.types.core.int4 import Int4
++from data.model.types.core.vec4 import Vec4
++from data.model.types.transform_components.mesh_components.bone_weights import BoneWeight
++from utils.exceptions import ArgumentException
++from utils.yaml_load import get_yaml_parameter
++
++
++class OperationEditBoneWeights(Operation):
++    """Set the bone weights of vertices of a bending (skinned) mesh.
++
++    weights: {vertex index: [[bone index, ...up to 4], [weight, ...up to 4]]}
++    Needed when new vertices are made inside a face whose corners follow different bones: such a vertex has to blend the
++    corners' bones by its position in the face to move with the face."""
++
++    def __init__(self, transform: str, weights: dict[int, BoneWeight]):
++        self.transform = transform
++        self.weights = weights
++
++    def apply(self, mu_data: MuData, game_data_dir: Path):
++        mu_data.edit_bone_weights(self.transform, self.weights)
++
++    @staticmethod
++    def from_yaml(yaml: dict[str, Any]) -> 'OperationEditBoneWeights':
++        transform = get_yaml_parameter(yaml, "transform", str)
++        weights_yaml = yaml.get("weights", None)
++        if not isinstance(weights_yaml, dict):
++            raise ArgumentException("Missing or invalid parameter weights")
++        weights: dict[int, BoneWeight] = {}
++        for index, (bones, values) in weights_yaml.items():
++            if not 1 <= len(bones) <= 4 or len(bones) != len(values):
++                raise ArgumentException(f"Invalid bone weight for vertex {index}")
++            b = list(bones) + [0] * (4 - len(bones)); w = [float(v) for v in values] + [0.0] * (4 - len(values))
++            weights[int(index)] = BoneWeight(Int4(*[int(x) for x in b]), Vec4(*w))
++        return OperationEditBoneWeights(transform, weights)
+diff --git a/Patcher/data/model/operations/operation_factory.py b/Patcher/data/model/operations/operation_factory.py
+index 265cc73..0ed1ba3 100644
+--- a/Patcher/data/model/operations/operation_factory.py
++++ b/Patcher/data/model/operations/operation_factory.py
+@@ -6,6 +6,9 @@ from data.model.operations.assign_material import OperationAssignMaterial
+ from data.model.operations.copy_material import OperationCopyMaterial
+ from data.model.operations.copy_transform import OperationCopyTransform
+ from data.model.operations.copy_triangles import OperationCopyTriangles
++from data.model.operations.edit_bone_weights import OperationEditBoneWeights
++from data.model.operations.add_geometry import OperationAddGeometry
++from data.model.operations.edit_bindposes import OperationEditBindposes
+ from data.model.operations.edit_material_shader import OperationEditMaterialShader
+ from data.model.operations.edit_material_textures import OperationEditMaterialTextures
+ from data.model.operations.edit_normals import OperationEditNormals
+@@ -48,6 +51,12 @@ class OperationFactory:
+                 return OperationCopyTransform.from_yaml(data)
+             case "copy_triangles":
+                 return OperationCopyTriangles.from_yaml(data)
++            case "add_geometry":
++                return OperationAddGeometry.from_yaml(data)
++            case "edit_bindposes":
++                return OperationEditBindposes.from_yaml(data)
++            case "edit_bone_weights":
++                return OperationEditBoneWeights.from_yaml(data)
+             case "edit_material_shader":
+                 return OperationEditMaterialShader.from_yaml(data)
+             case "edit_material_textures":
+diff --git a/Patcher/data/model/operations/split_triangles.py b/Patcher/data/model/operations/split_triangles.py
+index a3c8062..f995e1b 100644
+--- a/Patcher/data/model/operations/split_triangles.py
++++ b/Patcher/data/model/operations/split_triangles.py
+@@ -1,7 +1,7 @@
+ from pathlib import Path
+ from typing import Any
+ 
+-from data.model.mu_data import MuData
++from data.model.mu_data import MuData, mesh_data_of
+ from data.model.operations.operation import Operation
+ from data.model.types.tag.tag_mu import MuTag
+ from utils.string_to_range import string_to_range
+@@ -9,10 +9,11 @@ from utils.yaml_load import get_yaml_parameter
+ 
+ 
+ class OperationSplitTriangles(Operation):
+-    def __init__(self, transform: str, destination: str | None, triangles: list[int]):
++    def __init__(self, transform: str, destination: str | None, triangles: list[int], child: bool = False):
+         self.transform = transform
+         self.destination = destination
+         self.triangles = triangles
++        self.child = child
+ 
+     def apply(self, mu_data: MuData, game_data_dir: Path):
+         if self.destination is None:
+@@ -22,8 +23,8 @@ class OperationSplitTriangles(Operation):
+ 
+         destinations = mu_data.get_transforms(self.destination)
+         if len(destinations) < 1:
+-            new_transform = mu_data.copy_transform(transform_name=self.transform, new_name=self.destination)
+-            mesh = new_transform[MuTag.MeshFilter]
++            new_transform = mu_data.copy_transform_for_split(self.transform, self.destination, self.child)
++            mesh = mesh_data_of(new_transform)
+             mesh.vertex_data.clear()
+             mesh.triangles.clear()
+ 
+@@ -42,7 +43,10 @@ class OperationSplitTriangles(Operation):
+         triangles_range = get_yaml_parameter(yaml, "triangles", str)
+         triangles = string_to_range(triangles_range)
+ 
++        child = bool(yaml.get("child", False))   # put the new transform under the source, so it follows its animations
++
+         return OperationSplitTriangles(
+             transform=transform,
+             destination=destination,
+-            triangles=triangles)
++            triangles=triangles,
++            child=child)
+diff --git a/Patcher/data/model/types/transform_components/mesh_components/bone_weights.py b/Patcher/data/model/types/transform_components/mesh_components/bone_weights.py
+index d80bd1a..f953020 100644
+--- a/Patcher/data/model/types/transform_components/mesh_components/bone_weights.py
++++ b/Patcher/data/model/types/transform_components/mesh_components/bone_weights.py
+@@ -20,10 +20,10 @@ class MeshBoneWeights(MuMeshComponent):
+     def read(reader: ByteReader, num_vertices: int) -> 'MeshBoneWeights':
+         bone_weights: list[BoneWeight] = []
+ 
++        # Unity's BoneWeight as the .mu stores it: (boneIndex0, weight0, boneIndex1, weight1, ..., weight3)
+         for _ in range(num_vertices):
+-            bone_weight_indices = reader.read_int4()
+-            bone_weight_weights = reader.read_vec4()
+-            bone_weights.append(BoneWeight(bone_weight_indices, bone_weight_weights))
++            pairs = [(reader.read_int(), reader.read_float()) for _ in range(4)]
++            bone_weights.append(BoneWeight(Int4(*[i for i, _ in pairs]), Vec4(*[w for _, w in pairs])))
+ 
+         return MeshBoneWeights(bone_weights=bone_weights)
+ 
+@@ -31,8 +31,10 @@ class MeshBoneWeights(MuMeshComponent):
+         writer.write_int(MuTag.MeshBoneWeights)
+ 
+         for bone_weight in self.bone_weights:
+-            writer.write_int4(bone_weight.indices)
+-            writer.write_vec4(bone_weight.weights)
++            i, w = bone_weight.indices, bone_weight.weights
++            for index, weight in ((i.x, w.x), (i.y, w.y), (i.z, w.z), (i.w, w.w)):
++                writer.write_int(index)
++                writer.write_float(weight)
+ 
+     # Modifications
+     def delete(self, indices: set[int]):
